@@ -1,58 +1,87 @@
-# Sluice — Intake & Routing
+# Sluice
 
-> Receive any evidence, recognise it, dedup it, and route each artifact to the right parser.
+Intake and routing for the [Citadel](https://github.com/sltcnb/citadel) DFIR pipeline.
 
-**Status: built** — intake entry point + async routing worker.
+Sluice takes evidence in, works out what each file is, and hands it to the parser that can read it. It accepts loose files, triage ZIPs (including the ones [Talon](https://github.com/sltcnb/talon) writes), disk images, and `.citadel` case archives exported by the platform. Every artifact is identified by magic bytes first, then extension, then filename; deduplicated by SHA-256; parsed by the matching [Babel](https://github.com/sltcnb/babel) plugin; and validated against the `ForensicEvent` contract before anything leaves the process.
 
-Sluice is the front door of the pipeline. It receives evidence (single files, triage ZIPs, disk images, or a Talon `.citadel` bundle), sniffs each artifact's type (**magic → extension → filename**), deduplicates by SHA-256, picks the matching **Babel** parser, validates every emitted `ForensicEvent` against the contract, and publishes the parsed stream onto the bus.
-
-This repo holds Sluice's `brick.yaml` + `capabilities.yaml` (its declared surface) and, under [`worker/`](worker/), the runtime that executes intake and routing — the Celery execution worker.
+This repo contains the declared surface (`brick.yaml`, `capabilities.yaml`) and the Celery runtime under [`worker/`](worker/).
 
 ## Pipeline position
 
 ```
-Talon ──bundle──▶ Sluice ──ForensicEvent──▶ Rosetta ──ECS──▶ store / Sigil / Anvil / Augur
+Talon ──bundle──▶ Sluice ──ForensicEvent──▶ Rosetta ──ECS──▶ Elasticsearch / Sigil / Anvil / Augur
                     │
-                    └─ routes each artifact to a Babel parser
+                    └─▶ Babel parser per artifact
 ```
 
-## Inputs → Outputs
+## What goes in and what comes out
 
-- **Consumes** — anything (`content_types: *`, `filenames: *`); accepts a Talon artifact bundle (`contracts/bundle_manifest/v1.json`) or loose files/dirs.
-- **Produces** — a validated `ForensicEvent` stream (`contracts/forensic_event/v1.json`), emitted to the bus (`events.parsed`) and indexed. Artifact types are whatever the selected Babel parser yields.
-- **Dependencies** — Babel (parsers), Redis (bus + queue), MinIO (blob store).
-- **Health** — `GET /healthz`.
+| | |
+|---|---|
+| Accepts | Any content type or filename. A Talon bundle manifest validates against `contracts/bundle_manifest/v1.json`. |
+| Emits | `ForensicEvent` stream (`contracts/forensic_event/v1.json`) on the `events.parsed` Redis stream, plus bulk-indexed docs in Elasticsearch. |
+| Needs | Babel, Redis (bus and queue), MinIO (blob store) |
+| Health | `GET /healthz` |
 
-## Declared capability
+Artifact types are whatever the selected Babel parser yields; Sluice does not define its own.
 
-`ingest_upload` — "Upload one or more artifacts; Sluice routes each to its parser."
+## Install
 
-- `files` (path, required) — artifacts, triage ZIPs, disk images, or a `.citadel` bundle.
-- `artifact_type` (string, optional) — force a type, overriding auto-detection for ambiguous files.
+The declared surface needs no install. For the runtime:
 
-Output: `events → timeline`.
+```bash
+cd worker
+pip install -r requirements.txt
+pip install git+https://github.com/sltcnb/citadel-contracts
+```
+
+Python 3.11 or newer.
+
+## Running the worker
+
+```bash
+celery -A celery_app worker -Q ingest,module,harvest -l info
+```
+
+Tasks are namespaced `ingest.*`, `module.*` and `harvest.*`. Each carries a file path, a `case_id`, a `company`, and an optional `force_artifact_type` that overrides detection.
+
+## Configuration
+
+Set through environment variables. The ones you will actually need:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `REDIS_URL` | | Bus and Celery broker |
+| `ELASTICSEARCH_URL` | | Where parsed events are indexed |
+| `MINIO_ENDPOINT` | | Blob store holding uploaded artifacts |
+| `MINIO_BUCKET` | `forensics-cases` | Bucket name |
+| `BUS_EMIT_ENABLED` | `false` | Publish to `bus:events.parsed:{company}` |
+| `INGEST_DEDUP_TTL` | 7 days | Lifetime of the `fo:ingest:seen_sha256:{case_id}` dedup key |
+| `PARSER_WALL_TIMEOUT_SEC` | | Kills a parser that runs too long |
+| `WORKER_MAX_IN_FLIGHT` | | Backpressure limit |
+
+Sandbox and resource limits (`PARSER_MEMORY_BYTES`, `SANDBOX_CPU_SECONDS`, `WORKER_SCRATCH_BUDGET_BYTES` and friends) are documented in [`worker/README.md`](worker/README.md).
+
+## Delivery guarantees
+
+Emission is at-least-once. Consumers are expected to deduplicate on `sha256`. Failed tasks retry with exponential backoff up to `WORKER_TASK_MAX_RETRIES`, then land in a dead-letter stream capped at `WORKER_DEAD_LETTER_MAXLEN`.
 
 ## Contracts
 
-Sourced from `brick.yaml`; all schemas are versioned in the [citadel-contracts](https://github.com/sltcnb/citadel-contracts) repo (Python package `citadel_contracts`, `pip install git+https://github.com/sltcnb/citadel-contracts`).
+Schemas live in [citadel-contracts](https://github.com/sltcnb/citadel-contracts):
 
-- **Consumes** — `contracts/bundle_manifest/v1.json` (Talon bundle), plus arbitrary content types/filenames (`*`) for loose uploads.
-- **Produces** — `contracts/forensic_event/v1.json`; artifact types are whatever the selected Babel parser yields.
+```bash
+pip install git+https://github.com/sltcnb/citadel-contracts
+```
 
-## Install & configuration
-
-The declared surface (`brick.yaml`, `capabilities.yaml`, this README) needs no install. The runtime lives in [`worker/`](worker/) — see its README for env vars, queues and the celery command.
-
-## In Citadel
-
-Sluice is the intake stage behind the dashboard upload and the Harvest flow. It runs Babel in-process for the hot parse path, validates with `citadel_contracts.validate_forensic_event`, and feeds Rosetta + the timeline. See [`worker/`](worker/) for queues, dedup keys, and bus emission, and `bus_topics.md` in [citadel-contracts](https://github.com/sltcnb/citadel-contracts).
+Validation at runtime goes through `citadel_contracts.validate_forensic_event`. Stream naming follows the `bus_topics` spec in the same repo.
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE) — run, modify and self-host for any
-**noncommercial** purpose. Commercial use requires prior written authorization
-signed by the copyright holder. See [LICENSING.md](LICENSING.md).
+[PolyForm Noncommercial 1.0.0](LICENSE). You can run, modify and self-host it for any noncommercial purpose. Commercial use needs written authorization from the copyright holder; see [LICENSING.md](LICENSING.md).
 
-## Part of the Citadel suite
+Note that this is a source-available license, not an OSI-approved open source license.
 
-Sluice is the intake stage of [Citadel](https://github.com/sltcnb/citadel). Upstream: [Talon](https://github.com/sltcnb/talon) (artifact bundles). Downstream: [Babel](https://github.com/sltcnb/babel) parsers, then [Rosetta](https://github.com/sltcnb/rosetta). Runtime dependencies (`brick.yaml`): Babel, Redis (bus + queue), MinIO (blob store). Runtime worker: in-repo under [`worker/`](worker/). Contracts: [citadel-contracts](https://github.com/sltcnb/citadel-contracts).
+## Related
+
+[Citadel](https://github.com/sltcnb/citadel) (platform) · [Talon](https://github.com/sltcnb/talon) (upstream) · [Babel](https://github.com/sltcnb/babel) (parsers) · [Rosetta](https://github.com/sltcnb/rosetta) (downstream) · [citadel-contracts](https://github.com/sltcnb/citadel-contracts) (schemas)
