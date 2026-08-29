@@ -31,7 +31,7 @@ jobs:
           pip install git+https://github.com/sltcnb/citadel-contracts
 
       - name: Test
-        run: pytest -q worker/tests --deselect worker/tests/test_collection_coverage.py --deselect worker/tests/test_routing_coverage.py --deselect worker/tests/test_thread_budget.py::test_compose_default_matches_code_fallback
+        run: pytest -q worker/tests --ignore=worker/tests/test_collection_coverage.py --ignore=worker/tests/test_routing_coverage.py -k "not test_compose_default_matches_code_fallback"
 
   lint:
     runs-on: ubuntu-latest
